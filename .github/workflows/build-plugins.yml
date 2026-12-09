@@ -1,0 +1,138 @@
+name: Build Earthquake OV Plugins
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-14
+            platform_id: macos
+          - name: Windows
+            os: windows-latest
+            platform_id: windows
+          - name: Linux
+            os: ubuntu-24.04
+            platform_id: linux
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Web UI Dependencies & Build React/Vite Bundle
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+
+      - name: Install Linux JUCE & WebKitGTK Dependencies
+        if: matrix.platform_id == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libasound2-dev \
+            libfreetype-dev \
+            libfontconfig1-dev \
+            libgl1-mesa-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libcurl4-openssl-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxinerama-dev \
+            libxrandr-dev \
+            libxrender-dev
+
+      - name: Download Windows WebView2 SDK
+        if: matrix.platform_id == 'windows'
+        shell: pwsh
+        run: |
+          $dest = "${{ github.workspace }}\webview2\Microsoft.Web.WebView2"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40" -OutFile "${{ github.workspace }}\webview2.zip"
+          Expand-Archive -Path "${{ github.workspace }}\webview2.zip" -DestinationPath $dest -Force
+          Remove-Item "${{ github.workspace }}\webview2.zip" -Force
+
+      - name: Configure CMake (macOS Universal)
+        if: matrix.platform_id == 'macos'
+        run: |
+          cmake -B build -G "Xcode" \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0"
+
+      - name: Configure CMake (Windows x64 + WebView2)
+        if: matrix.platform_id == 'windows'
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}\webview2\Microsoft.Web.WebView2"
+
+      - name: Configure CMake (Linux x64 + WebKit2GTK)
+        if: matrix.platform_id == 'linux'
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Plugin Targets
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Stage macOS Artifacts (Standalone, VST3, AU)
+        if: matrix.platform_id == 'macos'
+        run: |
+          mkdir -p artifacts/EarthquakeOV-macOS
+          cp -R "build/EarthquakeOV_artefacts/Release/Standalone/Earthquake OV.app" artifacts/EarthquakeOV-macOS/
+          cp -R "build/EarthquakeOV_artefacts/Release/VST3/Earthquake OV.vst3" artifacts/EarthquakeOV-macOS/
+          cp -R "build/EarthquakeOV_artefacts/Release/AU/Earthquake OV.component" artifacts/EarthquakeOV-macOS/
+          ls -la artifacts/EarthquakeOV-macOS
+
+      - name: Stage Windows Artifacts (Standalone, VST3)
+        if: matrix.platform_id == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "artifacts\EarthquakeOV-Windows\Standalone" | Out-Null
+          New-Item -ItemType Directory -Force -Path "artifacts\EarthquakeOV-Windows\VST3" | Out-Null
+          Copy-Item -Recurse -Force "build\EarthquakeOV_artefacts\Release\Standalone\*" "artifacts\EarthquakeOV-Windows\Standalone\"
+          Copy-Item -Recurse -Force "build\EarthquakeOV_artefacts\Release\VST3\Earthquake OV.vst3" "artifacts\EarthquakeOV-Windows\VST3\"
+          Get-ChildItem -Recurse "artifacts\EarthquakeOV-Windows" -Depth 2
+
+      - name: Stage Linux Artifacts (Standalone, VST3)
+        if: matrix.platform_id == 'linux'
+        run: |
+          mkdir -p artifacts/EarthquakeOV-Linux/Standalone
+          mkdir -p artifacts/EarthquakeOV-Linux/VST3
+          cp -R build/EarthquakeOV_artefacts/Release/Standalone/* artifacts/EarthquakeOV-Linux/Standalone/
+          cp -R "build/EarthquakeOV_artefacts/Release/VST3/Earthquake OV.vst3" artifacts/EarthquakeOV-Linux/VST3/
+          ls -la artifacts/EarthquakeOV-Linux
+
+      - name: Upload Platform Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EarthquakeOV-${{ matrix.name }}
+          path: artifacts/EarthquakeOV-${{ matrix.name }}
+          retention-days: 30
+          if-no-files-found: error

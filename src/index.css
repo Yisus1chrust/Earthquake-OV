@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow Condensed", system-ui, sans-serif;
+  --font-sans: "Manrope", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #09090b;
+    color: #f4f4f5;
+    font-family: var(--font-sans);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+/* Subtle metallic grain overlay for powder-coated cast-aluminum pedal finish */
+.chassis-grain {
+  background-image:
+    radial-gradient(rgba(255, 255, 255, 0.032) 1px, transparent 0),
+    radial-gradient(rgba(0, 0, 0, 0.25) 1px, transparent 0);
+  background-size: 6px 6px, 4px 4px;
+  background-position: 0 0, 2px 2px;
+}
+
+/* Brushed aluminum specular sheen for mechanical switches & screw heads */
+.brushed-metal {
+  background: conic-gradient(
+    from 135deg,
+    #3f3f46 0deg,
+    #a1a1aa 45deg,
+    #52525b 95deg,
+    #d4d4d8 150deg,
+    #3f3f46 215deg,
+    #a1a1aa 285deg,
+    #3f3f46 360deg
+  );
+}
+
+/* Anodized knurled knob skirt */
+.knob-cap {
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.16), transparent 48%),
+    radial-gradient(circle at 68% 72%, rgba(0, 0, 0, 0.72), transparent 58%),
+    linear-gradient(145deg, #27272a 0%, #141417 55%, #09090b 100%);
+}
+
+/* Jewel LED radial glow */
+.jewel-led-on {
+  background: radial-gradient(circle at 35% 30%, #fecaca 0%, #ef4444 38%, #991b1b 78%, #450a0a 100%);
+  box-shadow:
+    0 0 10px 2px rgba(239, 68, 68, 0.7),
+    0 0 24px 6px rgba(220, 38, 38, 0.38),
+    inset 0 1px 2px rgba(255, 255, 255, 0.65);
+}
+
+.jewel-led-off {
+  background: radial-gradient(circle at 35% 30%, #522323 0%, #2a1010 55%, #120606 100%);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.85),
+    0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Subtle recessed bevel for chassis compartments */
+.chassis-recess {
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(0, 0, 0, 0.9),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Custom subtle scrollbars if viewport is smaller than pedal */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #09090b;
+}
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}

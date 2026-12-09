@@ -1,0 +1,6 @@
+{
+  "name": "Earthquake OV",
+  "description": "Hybrid JUCE 8 C++ & React/Vite overdrive and seismic-alert modulation audio plugin by Modular Sound Technologies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
