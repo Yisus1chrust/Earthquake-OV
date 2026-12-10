@@ -55,7 +55,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-14
+            os: macos-15
             platform_id: macos
           - name: Windows
             os: windows-2022   # pinned: windows-latest may resolve to the VS2026 image, which lacks the VS 17 2022 generator
