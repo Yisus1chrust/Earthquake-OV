@@ -14,7 +14,6 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
-
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -24,7 +23,6 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return JucePlugin_Name; }
-
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -36,37 +34,38 @@ public:
     const juce::String getProgramName (int) override { return {}; }
     void changeProgramName (int, const juce::String&) override {}
 
-    // CRITICAL: Persistent DAW state serialization across window closes/switches & sessions
+    /** Session state: all APVTS parameters + preset name/flags + user preset list (JSON) in one XmlElement. */
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     SeismicOverdriveDSP::MeterSnapshot getMeterSnapshot() const noexcept { return dspEngine.getMeterSnapshot(); }
+
+    /** Incremented whenever the host restores a session (setStateInformation). */
     uint32_t getStateRevision() const noexcept { return stateRevision.load (std::memory_order_acquire); }
 
-    // JSON payloads for React WebView sync
-    juce::var buildStateJson() const;
-    juce::var buildUserPresetsJson() const;
-    juce::var buildFullPayloadJson() const;
+    /** True while parameters are being written on behalf of the WebView (prevents echoing them back). */
+    bool isApplyingUIState() const noexcept { return applyingUIState.load (std::memory_order_acquire) > 0; }
 
-    // Parameter edits from React UI with host automation notification
-    void setParameterFromUI (const juce::String& paramId, double rawValue);
+    // ---- WebView bridge -----------------------------------------------------------
+    juce::var buildStateJson() const;           // parameter values + preset metadata
+    juce::var buildFullPayloadJson();           // { state, userPresets }
+    juce::var applyStateFromUI (const juce::var& state, bool asGesture); // syncState / setState
+    juce::var savePresetsFromUI (const juce::var& presets);
+    juce::var loadPresetsForUI();
+    juce::var getPluginInfoJson() const;
+
     void beginParameterGesture (const juce::String& paramId);
     void endParameterGesture (const juce::String& paramId);
 
-    // User & Factory Preset operations backed by persistent disk storage
-    juce::var loadPresetFromUI (const juce::String& name, bool isUser);
-    juce::var saveUserPresetFromUI (const juce::String& name);
-    juce::var deleteUserPresetFromUI (const juce::String& name);
+    static constexpr int kStateSchemaVersion = 3;
 
 private:
-    void applyPresetDataToAPVTS (const PresetManager::PresetData& preset);
+    SeismicOverdriveDSP::Parameters readParameters() const noexcept;
 
     juce::AudioProcessorValueTreeState apvts;
-    PresetManager presetManager;
     SeismicOverdriveDSP dspEngine;
 
-    // Atomic raw parameter pointers for zero-overhead audio-thread reads
     std::atomic<float>* driveParam       = nullptr;
     std::atomic<float>* toneParam        = nullptr;
     std::atomic<float>* rumbleParam      = nullptr;
@@ -80,13 +79,15 @@ private:
     std::atomic<float>* seismicOnParam   = nullptr;
     std::atomic<float>* bypassParam      = nullptr;
 
-    // Active preset metadata (message/state thread only, never touched in processBlock)
-    mutable juce::CriticalSection presetMetaLock;
+    // Custom (non-parameter) state. Message/state threads only — never read in processBlock.
+    mutable juce::CriticalSection customStateLock;
     juce::String activePresetName { "Fault Line Crunch" };
     bool activePresetIsUser   = false;
     bool activePresetModified = false;
+    juce::String userPresetsJson { "[]" };
 
     std::atomic<uint32_t> stateRevision { 1 };
+    std::atomic<int> applyingUIState { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EarthquakeOVAudioProcessor)
 };

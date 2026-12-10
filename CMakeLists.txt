@@ -10,8 +10,11 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment version")
 endif()
 
+option(EARTHQUAKE_BUILD_WEBUI "Run 'npm run build' as part of the CMake build when the web UI sources change" ON)
+option(EARTHQUAKE_BUILD_TESTS "Build the DSP unit test console app (EarthquakeOV_Tests)" OFF)
+
 # ------------------------------------------------------------------------------
-# 1. Fetch JUCE 8
+# 1. JUCE 8 (FetchContent). Offline builds: -DFETCHCONTENT_SOURCE_DIR_JUCE=/path/to/JUCE
 # ------------------------------------------------------------------------------
 include(FetchContent)
 
@@ -27,55 +30,83 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(JUCE)
 
 # ------------------------------------------------------------------------------
-# 2. Bundle React/Vite `dist/` into EmbeddedWebAssets.h / EmbeddedWebAssets.cpp
+# 2. Web UI: single self-contained dist/index.html (vite-plugin-singlefile),
+#    embedded into the binary with juce_add_binary_data. No files are copied next
+#    to the plugin, so every format is fully self-contained.
 # ------------------------------------------------------------------------------
-set(WEB_DIST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dist")
-set(GENERATED_ASSETS_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(WEB_UI_HTML "${CMAKE_CURRENT_SOURCE_DIR}/dist/index.html")
 
-find_program(NODE_EXECUTABLE NAMES node nodejs REQUIRED)
+if(EARTHQUAKE_BUILD_WEBUI)
+    find_program(NPM_EXECUTABLE NAMES npm.cmd npm)
+endif()
 
-if(NOT EXISTS "${WEB_DIST_DIR}/index.html")
+if(EARTHQUAKE_BUILD_WEBUI AND NPM_EXECUTABLE)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/node_modules")
+        message(STATUS "Earthquake OV: installing web UI dependencies (npm ci)")
+        execute_process(
+            COMMAND "${NPM_EXECUTABLE}" ci --no-audit --no-fund
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE NPM_CI_RESULT)
+        if(NOT NPM_CI_RESULT EQUAL 0)
+            message(FATAL_ERROR "'npm ci' failed. Install Node.js 24+ or configure with -DEARTHQUAKE_BUILD_WEBUI=OFF and a prebuilt dist/index.html.")
+        endif()
+    endif()
+
+    file(GLOB_RECURSE WEB_UI_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*")
+    list(APPEND WEB_UI_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/index.html"
+        "${CMAKE_CURRENT_SOURCE_DIR}/package.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vite.config.ts"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsconfig.json")
+
+    add_custom_command(
+        OUTPUT  "${WEB_UI_HTML}"
+        COMMAND "${NPM_EXECUTABLE}" run build
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS ${WEB_UI_SOURCES}
+        COMMENT "Building the Earthquake OV web UI (vite -> dist/index.html)"
+        VERBATIM)
+elseif(NOT EXISTS "${WEB_UI_HTML}")
     message(FATAL_ERROR
-        "React/Vite production build not found at '${WEB_DIST_DIR}/index.html'. "
-        "Run 'npm ci && npm run build' before running CMake.")
+        "Web UI bundle not found at '${WEB_UI_HTML}'. Run 'npm ci && npm run build' first "
+        "or enable EARTHQUAKE_BUILD_WEBUI with npm available on PATH.")
 endif()
 
-execute_process(
-    COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed-web-assets.mjs"
-            "${WEB_DIST_DIR}" "${GENERATED_ASSETS_DIR}"
-    RESULT_VARIABLE EMBED_RESULT
-)
-if(NOT EMBED_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to embed Vite web assets from ${WEB_DIST_DIR}")
-endif()
+juce_add_binary_data(EarthquakeOV_WebUI
+    HEADER_NAME EarthquakeWebUI.h
+    NAMESPACE   EarthquakeWebUI
+    SOURCES     "${WEB_UI_HTML}")
+
+set_target_properties(EarthquakeOV_WebUI PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # ------------------------------------------------------------------------------
-# 3. Configure Plugin Formats per Platform
+# 3. Plugin target
 # ------------------------------------------------------------------------------
-set(EARTHQUAKE_FORMATS Standalone VST3)
+set(EARTHQUAKE_FORMATS VST3 Standalone)
 if(APPLE)
     list(APPEND EARTHQUAKE_FORMATS AU)
 endif()
 
 juce_add_plugin(EarthquakeOV
-    COMPANY_NAME               "Modular Sound Technologies"
-    COMPANY_COPYRIGHT          "Copyright (c) Modular Sound Technologies"
-    COMPANY_WEBSITE            "https://modularsoundtechnologies.com"
-    BUNDLE_ID                  "com.modularsoundtechnologies.earthquakeov"
-    PLUGIN_MANUFACTURER_CODE   MstX
-    PLUGIN_CODE                EqOv
-    PRODUCT_NAME               "Earthquake OV"
-    IS_SYNTH                   FALSE
-    NEEDS_MIDI_INPUT           FALSE
-    NEEDS_MIDI_OUTPUT          FALSE
-    IS_MIDI_EFFECT             FALSE
+    COMPANY_NAME                "Modular Sound Technologies"
+    COMPANY_COPYRIGHT           "Copyright (c) Modular Sound Technologies"
+    COMPANY_WEBSITE             "https://modularsoundtechnologies.com"
+    BUNDLE_ID                   "com.modularsoundtechnologies.earthquakeov"
+    PLUGIN_MANUFACTURER_CODE    MstX
+    PLUGIN_CODE                 EqOv
+    PRODUCT_NAME                "Earthquake OV"
+    IS_SYNTH                    FALSE
+    NEEDS_MIDI_INPUT            FALSE
+    NEEDS_MIDI_OUTPUT           FALSE
+    IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    COPY_PLUGIN_AFTER_BUILD    FALSE
-    NEEDS_WEB_BROWSER          TRUE
-    NEEDS_WEBVIEW2             TRUE
-    FORMATS                    ${EARTHQUAKE_FORMATS}
-    VST3_CATEGORIES            "Fx" "Distortion" "Modulation"
-    AU_MAIN_TYPE               "kAudioUnitType_Effect"
+    COPY_PLUGIN_AFTER_BUILD     FALSE
+    NEEDS_WEB_BROWSER           TRUE
+    NEEDS_WEBVIEW2              TRUE
+    FORMATS                     ${EARTHQUAKE_FORMATS}
+    VST3_CATEGORIES             "Fx" "Distortion" "Modulation"
+    AU_MAIN_TYPE                "kAudioUnitType_Effect"
 )
 
 target_sources(EarthquakeOV
@@ -87,18 +118,17 @@ target_sources(EarthquakeOV
         Source/PluginProcessor.cpp
         Source/PluginEditor.h
         Source/PluginEditor.cpp
-        "${GENERATED_ASSETS_DIR}/EmbeddedWebAssets.h"
-        "${GENERATED_ASSETS_DIR}/EmbeddedWebAssets.cpp"
 )
 
-target_include_directories(EarthquakeOV
-    PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/Source"
-        "${GENERATED_ASSETS_DIR}"
-)
+target_include_directories(EarthquakeOV PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
 
 target_compile_definitions(EarthquakeOV
     PUBLIC
+        # Project flags (JUCE itself does not read these; they document the build intent
+        # and are available to the code): this target is a plug-in and the Standalone
+        # wrapper is not expected to show a custom options page.
+        JUCE_IS_PLUGIN=1
+        JUCE_WANTS_OPTIONS_PAGE=0
         JUCE_WEB_BROWSER=1
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
@@ -109,10 +139,12 @@ target_compile_definitions(EarthquakeOV
 
 target_link_libraries(EarthquakeOV
     PRIVATE
-        juce::juce_audio_utils
+        EarthquakeOV_WebUI
         juce::juce_audio_processors
-        juce::juce_dsp
+        juce::juce_audio_plugin_client
+        juce::juce_audio_utils
         juce::juce_gui_extra
+        juce::juce_dsp
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
@@ -120,33 +152,23 @@ target_link_libraries(EarthquakeOV
 )
 
 # ------------------------------------------------------------------------------
-# 4. Copy React/Vite `dist/` into each binary's Resources/web directory as well
-#    (dual-path guarantee: embedded binary lookup + bundle Resources fallback)
+# 4. Unit tests (DSP gain staging, bypass transparency, smoothing)
 # ------------------------------------------------------------------------------
-function(earthquake_copy_web_assets_to_target target_name rel_resources_dir)
-    if(TARGET ${target_name})
-        add_custom_command(TARGET ${target_name} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory
-                "$<TARGET_FILE_DIR:${target_name}>/${rel_resources_dir}/web"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${WEB_DIST_DIR}"
-                "$<TARGET_FILE_DIR:${target_name}>/${rel_resources_dir}/web"
-            COMMENT "Copying Vite web UI assets into ${target_name} Resources/web"
-        )
-    endif()
-endfunction()
+if(EARTHQUAKE_BUILD_TESTS)
+    enable_testing()
 
-if(APPLE)
-    # macOS bundles place binary in Contents/MacOS and resources in Contents/Resources
-    earthquake_copy_web_assets_to_target(EarthquakeOV_Standalone "../Resources")
-    earthquake_copy_web_assets_to_target(EarthquakeOV_VST3       "../Resources")
-    earthquake_copy_web_assets_to_target(EarthquakeOV_AU         "../Resources")
-elseif(WIN32)
-    # Windows Standalone places Resources beside .exe; VST3 bundle has Contents/Resources
-    earthquake_copy_web_assets_to_target(EarthquakeOV_Standalone "Resources")
-    earthquake_copy_web_assets_to_target(EarthquakeOV_VST3       "../Resources")
-else()
-    # Linux Standalone places Resources beside binary; VST3 bundle has Contents/Resources
-    earthquake_copy_web_assets_to_target(EarthquakeOV_Standalone "Resources")
-    earthquake_copy_web_assets_to_target(EarthquakeOV_VST3       "../Resources")
+    juce_add_console_app(EarthquakeOV_Tests PRODUCT_NAME "EarthquakeOV Tests")
+    target_sources(EarthquakeOV_Tests PRIVATE Tests/DSPTests.cpp)
+    target_include_directories(EarthquakeOV_Tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+    target_compile_definitions(EarthquakeOV_Tests PRIVATE
+        JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_UNIT_TESTS=1)
+    target_link_libraries(EarthquakeOV_Tests
+        PRIVATE
+            juce::juce_audio_basics
+            juce::juce_dsp
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_warning_flags)
+
+    add_test(NAME EarthquakeOV_DSPTests COMMAND EarthquakeOV_Tests)
 endif()

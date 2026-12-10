@@ -1,3 +1,4 @@
+@import "./fonts.css";
 @import "tailwindcss";
 
 @theme {
@@ -18,7 +19,25 @@
     font-family: var(--font-sans);
     user-select: none;
     -webkit-user-select: none;
+    overflow: hidden;
   }
+
+  input,
+  textarea {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+}
+
+/* ViewportScaler: fixed design canvas uniformly scaled to fit the resizable plugin window */
+.viewport-scale-shell {
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.viewport-scale-root {
+  will-change: transform;
 }
 
 /* Subtle metallic grain overlay for powder-coated cast-aluminum pedal finish */

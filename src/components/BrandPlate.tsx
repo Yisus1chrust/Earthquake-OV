@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-
-const LOGO_PATH = '/assets/aistudio/MODULAR_SOUND_TECHNOLOGIES_V3.3_FONT_TBG_a208dbed.png';
+import LOGO_PATH from '../assets/mst-logo.png';
 
 /**
  * Dedicated silk-screened hardware branding plate for Modular Sound Technologies.
@@ -18,7 +17,6 @@ export const BrandPlate: React.FC = () => {
           <img
             src={LOGO_PATH}
             alt="Modular Sound Technologies logo"
-            referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
             className="h-full w-full object-contain invert brightness-95 opacity-95"
           />

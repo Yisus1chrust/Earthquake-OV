@@ -1,46 +1,77 @@
 # Earthquake OV — Modular Sound Technologies
 
-Hybrid **JUCE 8 C++20** DSP + **React/Vite WebView** overdrive and seismic-alert modulation audio plugin. Builds into **Standalone**, **VST3**, and **AU (macOS)** targets across macOS, Windows (WebView2), and Linux (WebKit2GTK).
+Overdrive + seismic-alert modulation audio plug-in (VST3 / AU / Standalone) built with
+JUCE 8 and a React/Vite WebView UI that is embedded into the binary.
+
+![UI](docs/ui-screenshot.jpg)
 
 ## Repository Structure
 
-```text
-├── .github/workflows/build-plugins.yml   # CI/CD matrix for macOS, Windows, Linux
-├── CMakeLists.txt                        # JUCE 8 + WebView2 + dual embedded/bundle asset setup
-├── scripts/embed-web-assets.mjs          # Embeds Vite dist/ into C++ EmbeddedWebAssets
-├── Source/
-│   ├── PluginParameters.h                # Shared APVTS parameter IDs, ranges, and layout
-│   ├── PresetManager.h                   # Cross-platform JSON user preset disk storage
-│   ├── SeismicOverdriveDSP.h             # 4x oversampled overdrive + seismic-alert LFO DSP
-│   ├── PluginProcessor.h / .cpp          # JUCE AudioProcessor + XML state & preset sync
-│   └── PluginEditor.h / .cpp             # JUCE 8 WebBrowserComponent + native bridge
-├── public/assets/aistudio/               # Modular Sound Technologies logo asset
-└── src/
-    ├── types/plugin.ts                   # Parameter specs, skew curves, and factory presets
-    ├── bridge/juceBridge.ts              # JUCE 8 native function + event bridge
-    ├── components/                       # RotaryKnob, ToggleSwitch, Footswitch, SeismographDisplay, HardwareMeter, BrandPlate, SeismicBackdrop
-    └── App.tsx                           # Earthquake OV pedal faceplate
+```
+CMakeLists.txt                 JUCE 8 plug-in target, web UI embedded via juce_add_binary_data
+Source/
+  PluginParameters.h           Full APVTS layout (12 parameters)
+  SeismicOverdriveDSP.h        DSP engine (oversampled saturation, seismic modulation, limiter)
+  PluginProcessor.{h,cpp}      Audio processing, XML session state, WebView bridge back-end
+  PluginEditor.{h,cpp}         WebBrowserComponent host, native functions, 100 ms event timer
+  PresetManager.h              User preset library (JSON, shared across instances)
+Tests/DSPTests.cpp             DSP unit tests (-DEARTHQUAKE_BUILD_TESTS=ON)
+src/                           React UI (ViewportScaler 900x600, preset manager, JUCE bridge)
+scripts/verify-single-file.mjs Asserts dist/ contains one self-contained index.html
+.github/workflows/             CI: web UI, macOS (VST3/AU/Standalone), Windows + Linux (VST3/Standalone)
 ```
 
 ## DSP Signal Chain
 
-1. **Pre-Conditioning HPF (28 Hz):** Cleans sub-sonic DC rumble before clipping.
-2. **4× Polyphase Oversampled Overdrive Core:** Three analog-modeled topologies (`Tube`, `Fault`, `Magma`) with anti-aliasing half-band filtering and DC blocking.
-3. **Tectonic Rumble Stage:** Warmly saturated 74 Hz resonant low-band weight.
-4. **Active Tone Stack:** Smooth post-drive low-pass and presence tilt.
-5. **Seismic-Alert Modulation Engine:** Morphable slew-limited LFO (`Swell` → `Tremor` → `Alert`) targeting `Amp`, `Filter`, or `Dual` (coupled fractional-delay micro-pitch warble + resonant sweep + amplitude pulse), with independent `Seismic Mod` engage switch.
-6. **Latency-Compensated Parallel Blend & True Bypass:** Sample-accurate dry delay matching the oversampler group delay, soft output ceiling, and click-free 10 ms bypass crossfade.
+1. Sub-sonic high-pass (28 Hz) on the wet path only.
+2. 4x oversampled waveshaper (Tube / Fault / Magma). Drive is ramped per oversampled sample;
+   below 10 % drive the stage blends to a perfectly linear path (0 % = clean).
+3. DC blocker (18 Hz, sample-rate aware), rumble low-band weight, tone stack.
+4. Seismic-alert modulation (Amp / Filter / Dual) driven by an LFO, placed **after** saturation.
+5. Output trim and soft ceiling bounded to ±1.0.
+6. Latency-compensated dry/wet blend → stereo-linked zero-latency peak limiter (ceiling 1.0).
+7. Click-free bypass crossfade against the untouched dry signal (bit-exact when bypassed).
 
-## Local Build Instructions
+All continuous parameters use `juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>`
+with a 30 ms ramp evaluated per sample. Clipping-stage switches crossfade over 30 ms.
+
+## State and Presets
+
+- `getStateInformation` writes one `XmlElement`: all APVTS parameters, the preset name /
+  user / modified flags, and the user preset list as a JSON text child (`<UserPresets>`).
+  `setStateInformation` parses and validates everything before committing it in one step.
+- User presets are also written to a shared library file:
+  - macOS: `~/Library/Audio/Presets/Modular Sound Technologies/Earthquake OV/UserPresets.json`
+  - Windows: `%APPDATA%\Modular Sound Technologies\Earthquake OV\Presets\UserPresets.json`
+  - Linux: `~/.config/Modular Sound Technologies/Earthquake OV/Presets/UserPresets.json`
+
+## WebView Bridge
+
+Native functions: `getState`, `setState`, `syncState`, `savePresets`, `loadPresets`,
+`getPluginInfo`, `beginGesture`, `endGesture`.
+Events (every 100 ms while visible): `meterData`, `masterState` (host-side parameter changes),
+`stateRestored` (session restored by the host).
+
+## Local Build
+
+Requirements: Node.js 24, CMake ≥ 3.22, a C++20 compiler; Linux also needs
+`libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev` (see the workflow for the full list).
 
 ```bash
-# 1. Build React/Vite frontend into dist/
+# 1. Web UI (single self-contained dist/index.html)
 npm ci
-npm run build
+npm run build          # vite build + single-file verification
+npx tsc --noEmit       # typecheck
 
-# 2. Configure & build native plugins with CMake + JUCE 8
+# 2. Plug-ins (CMake rebuilds the UI automatically when src/ changes; disable with -DEARTHQUAKE_BUILD_WEBUI=OFF)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
+
+# 3. Optional DSP unit tests
+cmake -B build -DEARTHQUAKE_BUILD_TESTS=ON && cmake --build build --target EarthquakeOV_Tests
+ctest --test-dir build --output-on-failure
 ```
 
-On Windows, install the `Microsoft.Web.WebView2` NuGet package and pass `-DJUCE_WEBVIEW2_PACKAGE_LOCATION=<path-to-Microsoft.Web.WebView2>` to CMake (handled automatically in `.github/workflows/build-plugins.yml`).
+Windows needs the WebView2 SDK NuGet package; pass its parent folder with
+`-DJUCE_WEBVIEW2_PACKAGE_LOCATION=<folder containing Microsoft.Web.WebView2.*>`.
+Artefacts are written to `build/EarthquakeOV_artefacts/Release/`.
