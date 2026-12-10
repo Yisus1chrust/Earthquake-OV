@@ -2,14 +2,53 @@ name: Build Earthquake OV Plugins
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+  WEBVIEW2_SDK_VERSION: '1.0.2903.40'
+
 jobs:
+  web-ui:
+    name: Web UI (typecheck + single-file build)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Build single-file UI
+        run: npm run build
+
+      - name: Upload web UI bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: EarthquakeOV-WebUI-index-html
+          path: dist/index.html
+          retention-days: 14
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.name }})
+    needs: web-ui
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,120 +58,187 @@ jobs:
             os: macos-14
             platform_id: macos
           - name: Windows
-            os: windows-latest
+            os: windows-2022   # pinned: windows-latest may resolve to the VS2026 image, which lacks the VS 17 2022 generator
             platform_id: windows
           - name: Linux
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             platform_id: linux
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v6
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+      - name: Download web UI bundle
+        uses: actions/download-artifact@v7
         with:
-          node-version: '20'
+          name: EarthquakeOV-WebUI-index-html
+          path: dist
 
-      - name: Install Web UI Dependencies & Build React/Vite Bundle
-        shell: bash
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
-          fi
-          npm run build
+      - name: Restore JUCE + CMake build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/_deps
+            build/CMakeFiles
+            build/CMakeCache.txt
+          key: cmake-${{ runner.os }}-${{ matrix.os }}-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            cmake-${{ runner.os }}-${{ matrix.os }}-
 
-      - name: Install Linux JUCE & WebKitGTK Dependencies
+      - name: Install Linux dependencies (JUCE + WebKitGTK)
         if: matrix.platform_id == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            cmake \
-            ninja-build \
-            pkg-config \
-            libasound2-dev \
-            libfreetype-dev \
-            libfontconfig1-dev \
-            libgl1-mesa-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libcurl4-openssl-dev \
-            libx11-dev \
-            libxcomposite-dev \
-            libxcursor-dev \
-            libxext-dev \
-            libxinerama-dev \
-            libxrandr-dev \
-            libxrender-dev
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libasound2-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libcurl4-openssl-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev
 
-      - name: Download Windows WebView2 SDK
+      - name: Install WebView2 SDK (NuGet) and WebView2 runtime
         if: matrix.platform_id == 'windows'
         shell: pwsh
         run: |
-          $dest = "${{ github.workspace }}\webview2\Microsoft.Web.WebView2"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40" -OutFile "${{ github.workspace }}\webview2.zip"
-          Expand-Archive -Path "${{ github.workspace }}\webview2.zip" -DestinationPath $dest -Force
-          Remove-Item "${{ github.workspace }}\webview2.zip" -Force
+          $sdkRoot = Join-Path "${{ github.workspace }}" "webview2"
+          New-Item -ItemType Directory -Force -Path $sdkRoot | Out-Null
+          nuget install Microsoft.Web.WebView2 -Version $env:WEBVIEW2_SDK_VERSION -OutputDirectory $sdkRoot -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw "NuGet install of Microsoft.Web.WebView2 failed" }
+          Get-ChildItem $sdkRoot
 
-      - name: Configure CMake (macOS Universal)
+          $runtimeKeys = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          )
+          $installed = $runtimeKeys | Where-Object { Test-Path $_ } | ForEach-Object { (Get-ItemProperty $_).pv } | Where-Object { $_ -and $_ -ne '0.0.0.0' }
+          if ($installed) {
+            Write-Host "WebView2 runtime already installed: $installed"
+          } else {
+            choco install webview2-runtime -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "WebView2 runtime installation failed" }
+          }
+
+      - name: Configure CMake (macOS universal, VST3 + AU + Standalone)
         if: matrix.platform_id == 'macos'
         run: |
-          cmake -B build -G "Xcode" \
+          cmake -B build -G Xcode \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0"
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" \
+            -DEARTHQUAKE_BUILD_WEBUI=OFF
 
       - name: Configure CMake (Windows x64 + WebView2)
         if: matrix.platform_id == 'windows'
         shell: pwsh
         run: |
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
-            -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}\webview2\Microsoft.Web.WebView2"
+            -DEARTHQUAKE_BUILD_WEBUI=OFF `
+            -DJUCE_WEBVIEW2_PACKAGE_LOCATION="${{ github.workspace }}/webview2"
 
       - name: Configure CMake (Linux x64 + WebKit2GTK)
         if: matrix.platform_id == 'linux'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEARTHQUAKE_BUILD_WEBUI=OFF -DEARTHQUAKE_BUILD_TESTS=ON
 
-      - name: Build Plugin Targets
+      - name: Build plugin targets (macOS)
+        if: matrix.platform_id == 'macos'
+        run: cmake --build build --config Release --parallel --target EarthquakeOV_VST3 EarthquakeOV_AU EarthquakeOV_Standalone
+
+      - name: Build plugin targets (Windows / Linux)
+        if: matrix.platform_id != 'macos'
+        run: cmake --build build --config Release --parallel --target EarthquakeOV_VST3 EarthquakeOV_Standalone
+
+      - name: Build and run DSP unit tests (Linux)
+        if: matrix.platform_id == 'linux'
         run: |
-          cmake --build build --config Release --parallel
+          cmake --build build --config Release --parallel --target EarthquakeOV_Tests
+          ctest --test-dir build --output-on-failure -C Release
 
-      - name: Stage macOS Artifacts (Standalone, VST3, AU)
+      - name: Stage artifacts (macOS)
         if: matrix.platform_id == 'macos'
         run: |
-          mkdir -p artifacts/EarthquakeOV-macOS
-          cp -R "build/EarthquakeOV_artefacts/Release/Standalone/Earthquake OV.app" artifacts/EarthquakeOV-macOS/
-          cp -R "build/EarthquakeOV_artefacts/Release/VST3/Earthquake OV.vst3" artifacts/EarthquakeOV-macOS/
-          cp -R "build/EarthquakeOV_artefacts/Release/AU/Earthquake OV.component" artifacts/EarthquakeOV-macOS/
-          ls -la artifacts/EarthquakeOV-macOS
+          set -euo pipefail
+          R=build/EarthquakeOV_artefacts/Release
+          mkdir -p staging/VST3 staging/AU staging/Standalone
+          cp -R "$R/VST3/Earthquake OV.vst3" staging/VST3/
+          cp -R "$R/AU/Earthquake OV.component" staging/AU/
+          cp -R "$R/Standalone/Earthquake OV.app" staging/Standalone/
 
-      - name: Stage Windows Artifacts (Standalone, VST3)
+      - name: Stage artifacts (Windows)
         if: matrix.platform_id == 'windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "artifacts\EarthquakeOV-Windows\Standalone" | Out-Null
-          New-Item -ItemType Directory -Force -Path "artifacts\EarthquakeOV-Windows\VST3" | Out-Null
-          Copy-Item -Recurse -Force "build\EarthquakeOV_artefacts\Release\Standalone\*" "artifacts\EarthquakeOV-Windows\Standalone\"
-          Copy-Item -Recurse -Force "build\EarthquakeOV_artefacts\Release\VST3\Earthquake OV.vst3" "artifacts\EarthquakeOV-Windows\VST3\"
-          Get-ChildItem -Recurse "artifacts\EarthquakeOV-Windows" -Depth 2
+          $R = "build\EarthquakeOV_artefacts\Release"
+          New-Item -ItemType Directory -Force -Path staging\VST3, staging\Standalone | Out-Null
+          Copy-Item -Recurse -Force "$R\VST3\Earthquake OV.vst3" staging\VST3\
+          Copy-Item -Recurse -Force "$R\Standalone\*" staging\Standalone\
 
-      - name: Stage Linux Artifacts (Standalone, VST3)
+      - name: Stage artifacts (Linux)
         if: matrix.platform_id == 'linux'
         run: |
-          mkdir -p artifacts/EarthquakeOV-Linux/Standalone
-          mkdir -p artifacts/EarthquakeOV-Linux/VST3
-          cp -R build/EarthquakeOV_artefacts/Release/Standalone/* artifacts/EarthquakeOV-Linux/Standalone/
-          cp -R "build/EarthquakeOV_artefacts/Release/VST3/Earthquake OV.vst3" artifacts/EarthquakeOV-Linux/VST3/
-          ls -la artifacts/EarthquakeOV-Linux
+          set -euo pipefail
+          R=build/EarthquakeOV_artefacts/Release
+          mkdir -p staging/VST3 staging/Standalone
+          cp -R "$R/VST3/Earthquake OV.vst3" staging/VST3/
+          cp -R "$R/Standalone/." staging/Standalone/
 
-      - name: Upload Platform Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload VST3
+        uses: actions/upload-artifact@v6
         with:
-          name: EarthquakeOV-${{ matrix.name }}
-          path: artifacts/EarthquakeOV-${{ matrix.name }}
-          retention-days: 30
+          name: EarthquakeOV-${{ matrix.name }}-VST3
+          path: staging/VST3
+          retention-days: 14
           if-no-files-found: error
+
+      - name: Upload Standalone
+        uses: actions/upload-artifact@v6
+        with:
+          name: EarthquakeOV-${{ matrix.name }}-Standalone
+          path: staging/Standalone
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload AU
+        if: matrix.platform_id == 'macos'
+        uses: actions/upload-artifact@v6
+        with:
+          name: EarthquakeOV-${{ matrix.name }}-AU
+          path: staging/AU
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: stable
+    steps:
+      - name: Download all plugin artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: EarthquakeOV-*
+          path: artifacts
+
+      - name: Zip artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cd artifacts
+          for d in */; do
+            name="${d%/}"
+            (cd "$name" && zip -qr "../../release/${name}.zip" .)
+          done
+          ls -la ../release
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release/*.zip
+          generate_release_notes: true
