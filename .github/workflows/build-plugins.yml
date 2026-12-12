@@ -164,6 +164,25 @@ jobs:
           cp -R "$R/AU/Earthquake OV.component" staging/AU/
           cp -R "$R/Standalone/Earthquake OV.app" staging/Standalone/
 
+      - name: Sign, notarize & build installer (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTS_P12_BASE64: ${{ secrets.MACOS_CERTS_P12_BASE64 }}
+          MACOS_CERTS_PASSWORD: ${{ secrets.MACOS_CERTS_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/macos-sign-notarize.sh "staging" "Earthquake OV" com.modularsoundtechnologies.earthquakeov
+
+      - name: Upload signed macOS installer
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v6
+        with:
+          name: Earthquake-OV-macOS-Signed-Installer
+          path: macos-signed/*
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Stage artifacts (Windows)
         if: matrix.platform_id == 'windows'
         shell: pwsh
