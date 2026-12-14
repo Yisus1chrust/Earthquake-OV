@@ -1,14 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { juceBridge } from './bridge/juceBridge';
+import {
+  beginGesture,
+  endGesture,
+  getJuceInitialState,
+  loadPresets,
+  parseMeterPayload,
+  parseStatePayload,
+  savePresets,
+  setStateToJuce,
+  subscribe,
+  syncStateToJuce,
+} from './bridge/juceBridge';
 import { BrandPlate } from './components/BrandPlate';
 import { Footswitch } from './components/Footswitch';
 import { HardwareMeter } from './components/HardwareMeter';
 import { PresetBar } from './components/PresetBar';
-import { DeletePresetModal, SavePresetModal } from './components/PresetModals';
+import { DeletePresetModal } from './components/PresetModals';
+import { PresetManagerModal } from './components/PresetManagerModal';
 import { RotaryKnob } from './components/RotaryKnob';
 import { SeismicBackdrop } from './components/SeismicBackdrop';
 import { SeismographDisplay } from './components/SeismographDisplay';
 import { ToggleSwitch } from './components/ToggleSwitch';
+import { ViewportScaler } from './components/ViewportScaler';
 import {
   ALERT_TARGETS,
   AlertTarget,
@@ -16,6 +29,8 @@ import {
   ClipMode,
   DEFAULT_STATE,
   EarthquakeState,
+  extractParamValues,
+  FACTORY_PRESETS,
   MeterData,
   NumericParamKey,
   PARAM_SPECS,
@@ -37,8 +52,14 @@ const CornerScrew: React.FC<{ className?: string }> = ({ className = '' }) => (
 export default function App() {
   const [state, setState] = useState<EarthquakeState>(DEFAULT_STATE);
   const [userPresets, setUserPresets] = useState<PresetEntry[]>([]);
-  const [saveModalOpen, setSaveModalOpen] = useState(false);
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [managerOpen, setManagerOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
+  // Latest state/presets for callbacks without stale closures
+  const stateRef = useRef(state);
+  const presetsRef = useRef(userPresets);
+  stateRef.current = state;
+  presetsRef.current = userPresets;
 
   const meterRef = useRef<MeterData>({
     inputLevel: 0,
@@ -48,48 +69,60 @@ export default function App() {
     hasAudio: false,
   });
 
-  // Hydrate full parameter state & scan disk user presets on mount / window reopen
+  const commitState = useCallback((next: EarthquakeState) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  // Restore all parameter values + selected preset on load and follow host-side changes
   useEffect(() => {
     let mounted = true;
-    juceBridge.init();
 
-    juceBridge.requestInitialState().then(({ state: initial, userPresets: presets }) => {
-      if (mounted) {
-        setState(initial);
-        setUserPresets(presets);
+    getJuceInitialState().then(({ state: initial, userPresets: presets }) => {
+      if (!mounted) return;
+      commitState(initial);
+      setUserPresets(presets);
+    });
+
+    const unsubRestored = subscribe('stateRestored', (raw) => {
+      const next = parseStatePayload(raw, stateRef.current);
+      if (mounted && next) commitState(next);
+      const presetsRaw = (raw as { userPresets?: unknown } | null)?.userPresets;
+      if (mounted && Array.isArray(presetsRaw)) {
+        void loadPresets().then((p) => mounted && setUserPresets(p));
       }
     });
 
-    const unsubState = juceBridge.onStateSync((synced) => {
-      if (mounted) {
-        setState(synced);
-      }
+    const unsubMaster = subscribe('masterState', (raw) => {
+      const next = parseStatePayload(raw, stateRef.current);
+      if (mounted && next) commitState(next);
     });
 
-    const unsubMeter = juceBridge.onMeterData((meter) => {
-      meterRef.current = meter;
+    const unsubMeter = subscribe('meterData', (raw) => {
+      const meter = parseMeterPayload(raw);
+      if (meter) meterRef.current = meter;
     });
 
     return () => {
       mounted = false;
-      unsubState();
+      unsubRestored();
+      unsubMaster();
       unsubMeter();
     };
-  }, []);
+  }, [commitState]);
 
   const updateParam = useCallback(
     <K extends ParamKey>(key: K, value: EarthquakeState[K]) => {
-      setState((prev) => {
-        const next: EarthquakeState = {
-          ...prev,
-          [key]: value,
-          activePresetModified: key === 'bypass' ? prev.activePresetModified : true,
-        };
-        juceBridge.setParameter(key, value as number | boolean, next);
-        return next;
-      });
+      const prev = stateRef.current;
+      const next: EarthquakeState = {
+        ...prev,
+        [key]: value,
+        activePresetModified: key === 'bypass' ? prev.activePresetModified : true,
+      };
+      commitState(next);
+      syncStateToJuce(next);
     },
-    []
+    [commitState]
   );
 
   const handleNumericChange = useCallback(
@@ -99,52 +132,89 @@ export default function App() {
     [updateParam]
   );
 
-  const handleGestureStart = useCallback((key: ParamKey) => () => {
-    juceBridge.beginGesture(key);
-  }, []);
+  const handleGestureStart = useCallback((key: ParamKey) => () => beginGesture(key), []);
+  const handleGestureEnd = useCallback((key: ParamKey) => () => endGesture(key), []);
 
-  const handleGestureEnd = useCallback((key: ParamKey) => () => {
-    juceBridge.endGesture(key);
-  }, []);
+  const setDiscrete = useCallback(
+    <K extends ParamKey>(key: K, value: EarthquakeState[K]) => {
+      beginGesture(key);
+      updateParam(key, value);
+      endGesture(key);
+    },
+    [updateParam]
+  );
 
   const handleRefreshPresets = useCallback(() => {
-    void juceBridge.refreshUserPresets().then((presets) => {
-      setUserPresets(presets);
-    });
+    void loadPresets().then(setUserPresets);
   }, []);
 
-  const handleSelectPreset = useCallback(
+  const recallPreset = useCallback(
     (name: string, isUser: boolean) => {
-      void juceBridge.loadPreset(name, isUser, state).then((res) => {
-        setState(res.state);
-        setUserPresets(res.userPresets);
-      });
+      const source = isUser ? presetsRef.current : FACTORY_PRESETS;
+      const preset = source.find((p) => p.name.toLowerCase() === name.trim().toLowerCase());
+      if (!preset) return;
+      const next: EarthquakeState = {
+        ...preset.values,
+        bypass: stateRef.current.bypass, // recalling a preset never toggles bypass
+        activePresetName: preset.name,
+        activePresetIsUser: isUser,
+        activePresetModified: false,
+      };
+      commitState(next);
+      setStateToJuce(next);
     },
-    [state]
+    [commitState]
   );
 
-  const handleConfirmSavePreset = useCallback(
+  const handleSavePreset = useCallback(
     async (name: string) => {
-      const res = await juceBridge.saveUserPreset(name, state);
-      setState(res.state);
-      setUserPresets(res.userPresets);
-      return { ok: res.ok, error: res.error };
+      const current = stateRef.current;
+      const entry: PresetEntry = { name, isUser: true, values: extractParamValues(current) };
+      const list = [
+        ...presetsRef.current.filter((p) => p.name.toLowerCase() !== name.toLowerCase()),
+        entry,
+      ];
+      try {
+        const stored = await savePresets(list);
+        setUserPresets(stored);
+        const next: EarthquakeState = {
+          ...current,
+          activePresetName: name,
+          activePresetIsUser: true,
+          activePresetModified: false,
+        };
+        commitState(next);
+        syncStateToJuce(next);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Could not save preset.' };
+      }
     },
-    [state]
+    [commitState]
   );
 
-  const handleConfirmDeletePreset = useCallback(async () => {
-    const res = await juceBridge.deleteUserPreset(state.activePresetName, state);
-    setState(res.state);
-    setUserPresets(res.userPresets);
-    return { ok: res.ok, error: res.error };
-  }, [state]);
+  const handleConfirmDelete = useCallback(async () => {
+    const name = deleteTarget;
+    if (!name) return { ok: false, error: 'No preset selected.' };
+    const list = presetsRef.current.filter((p) => p.name.toLowerCase() !== name.toLowerCase());
+    try {
+      const stored = await savePresets(list);
+      setUserPresets(stored);
+      const current = stateRef.current;
+      if (current.activePresetIsUser && current.activePresetName.toLowerCase() === name.toLowerCase()) {
+        const next = { ...current, activePresetIsUser: false, activePresetModified: true };
+        commitState(next);
+        syncStateToJuce(next);
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Could not delete preset.' };
+    }
+  }, [deleteTarget, commitState]);
 
   const toggleBypass = useCallback(() => {
-    juceBridge.beginGesture('bypass');
-    updateParam('bypass', !state.bypass);
-    juceBridge.endGesture('bypass');
-  }, [state.bypass, updateParam]);
+    setDiscrete('bypass', !stateRef.current.bypass);
+  }, [setDiscrete]);
 
   const active = !state.bypass;
   const seismicIntensity = active
@@ -152,11 +222,12 @@ export default function App() {
     : 0;
 
   return (
-    <main className="flex min-h-screen w-full items-center justify-center bg-[#060608] p-2 sm:p-4">
+    <ViewportScaler>
+    <main className="flex min-h-[600px] w-[900px] items-start justify-center bg-[#060608] p-2">
       {/* Rugged Cast-Metal Pedal Enclosure */}
       <section
         aria-label="Earthquake OV Audio Effect Pedal"
-        className="relative w-full max-w-[920px] rounded-[24px] border border-zinc-800/90 bg-[#101115] p-5 sm:p-6 shadow-[0_28px_70px_rgba(0,0,0,0.92),0_0_0_1px_rgba(255,255,255,0.04)_inset]"
+        className="relative w-full rounded-[24px] border border-zinc-800/90 bg-[#101115] px-5 py-4 shadow-[0_28px_70px_rgba(0,0,0,0.92),0_0_0_1px_rgba(255,255,255,0.04)_inset]"
       >
         {/* Charcoal & subtle red seismic swirl chassis artwork */}
         <SeismicBackdrop intensity={seismicIntensity} active={active} />
@@ -168,16 +239,21 @@ export default function App() {
         <CornerScrew className="bottom-3 right-3" />
 
         {/* Pedal Faceplate Content */}
-        <div className="relative z-10 flex flex-col gap-5">
+        <div className="relative z-10 flex flex-col gap-3">
           {/* Top Nameplate & Compact User Preset Manager Bar */}
-          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-3.5 px-2">
-            <div className="flex items-baseline gap-3">
-              <h1 className="font-display text-[32px] font-extrabold tracking-[0.06em] uppercase leading-none text-zinc-100">
-                Earthquake <span className="text-red-500">OV</span>
-              </h1>
-              <span className="hidden lg:inline text-xs font-medium tracking-[0.08em] text-zinc-400">
-                Overdrive · Seismic-Alert Modulator
+          <header className="flex items-center justify-between gap-4 border-b border-white/[0.07] pb-2.5 px-2">
+            <div className="flex flex-col gap-1">
+              <span className="font-display text-[11px] font-bold uppercase tracking-[0.32em] text-red-500/90">
+                Modular Sound Technologies
               </span>
+              <div className="flex items-baseline gap-3">
+                <h1 className="whitespace-nowrap font-display text-[30px] font-extrabold tracking-[0.06em] uppercase leading-none text-zinc-100">
+                  Earthquake <span className="text-red-500">OV</span>
+                </h1>
+                <span className="whitespace-nowrap text-xs font-medium tracking-[0.08em] text-zinc-400">
+                  Overdrive · Seismic-Alert Modulator
+                </span>
+              </div>
             </div>
 
             <PresetBar
@@ -185,17 +261,20 @@ export default function App() {
               activePresetIsUser={state.activePresetIsUser}
               activePresetModified={state.activePresetModified}
               userPresets={userPresets}
-              onSelectPreset={handleSelectPreset}
+              onSelectPreset={recallPreset}
               onRefreshPresets={handleRefreshPresets}
-              onOpenSaveModal={() => setSaveModalOpen(true)}
-              onOpenDeleteModal={() => setDeleteModalOpen(true)}
+              onOpenSaveModal={() => {
+                handleRefreshPresets();
+                setManagerOpen(true);
+              }}
+              onOpenDeleteModal={() => setDeleteTarget(state.activePresetName)}
             />
           </header>
 
           {/* Main 3-Column Control Deck */}
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-[1fr_216px_1fr] md:items-stretch">
+          <div className="grid grid-cols-[1fr_216px_1fr] items-stretch gap-4">
             {/* LEFT SECTION: OVERDRIVE ENGINE */}
-            <div className="flex flex-col justify-between gap-4 rounded-xl border border-white/[0.06] bg-black/25 px-4 py-4">
+            <div className="flex flex-col justify-between gap-4 rounded-xl border border-white/[0.06] bg-black/25 px-4 py-3">
               <div className="flex items-center justify-between border-b border-white/[0.06] pb-2">
                 <h2 className="font-display text-[14px] font-bold tracking-[0.18em] uppercase text-zinc-200">
                   Overdrive Stage
@@ -249,11 +328,7 @@ export default function App() {
                   options={CLIP_MODES}
                   value={state.clipMode}
                   disabled={!active}
-                  onChange={(val) => {
-                    juceBridge.beginGesture('clipMode');
-                    updateParam('clipMode', val);
-                    juceBridge.endGesture('clipMode');
-                  }}
+                  onChange={(val) => setDiscrete('clipMode', val)}
                 />
               </div>
             </div>
@@ -293,17 +368,13 @@ export default function App() {
                   ]}
                   value={state.seismicOn}
                   disabled={!active}
-                  onChange={(val) => {
-                    juceBridge.beginGesture('seismicOn');
-                    updateParam('seismicOn', val);
-                    juceBridge.endGesture('seismicOn');
-                  }}
+                  onChange={(val) => setDiscrete('seismicOn', val)}
                 />
               </div>
             </div>
 
             {/* RIGHT SECTION: SEISMIC-ALERT MODULATION ENGINE */}
-            <div className="flex flex-col justify-between gap-4 rounded-xl border border-white/[0.06] bg-black/25 px-4 py-4">
+            <div className="flex flex-col justify-between gap-4 rounded-xl border border-white/[0.06] bg-black/25 px-4 py-3">
               <div className="flex items-center justify-between border-b border-white/[0.06] pb-2">
                 <h2 className="font-display text-[14px] font-bold tracking-[0.18em] uppercase text-zinc-200">
                   Seismic-Alert Mod
@@ -357,19 +428,15 @@ export default function App() {
                   options={ALERT_TARGETS}
                   value={state.alertTarget}
                   disabled={!active || !state.seismicOn}
-                  onChange={(val) => {
-                    juceBridge.beginGesture('alertTarget');
-                    updateParam('alertTarget', val);
-                    juceBridge.endGesture('alertTarget');
-                  }}
+                  onChange={(val) => setDiscrete('alertTarget', val)}
                 />
               </div>
             </div>
           </div>
 
           {/* Bottom Stomp Deck: Branding | Footswitch | Signal Meters */}
-          <footer className="grid grid-cols-1 items-center gap-4 border-t border-white/[0.07] pt-4 px-2 sm:grid-cols-[1fr_auto_1fr]">
-            <div className="flex justify-center sm:justify-start">
+          <footer className="grid grid-cols-[1fr_auto_1fr] items-center gap-4 border-t border-white/[0.07] pt-3 px-2">
+            <div className="flex justify-start">
               <BrandPlate />
             </div>
 
@@ -377,29 +444,34 @@ export default function App() {
               <Footswitch active={active} onToggle={toggleBypass} />
             </div>
 
-            <div className="flex justify-center sm:justify-end">
+            <div className="flex justify-end">
               <HardwareMeter meterRef={meterRef} bypass={state.bypass} />
             </div>
           </footer>
         </div>
       </section>
 
-      {/* Save User Preset & Overwrite Confirmation Modal */}
-      <SavePresetModal
-        open={saveModalOpen}
+      {/* User preset manager: save / list / recall / delete */}
+      <PresetManagerModal
+        open={managerOpen}
         initialName={state.activePresetIsUser ? state.activePresetName : ''}
         userPresets={userPresets}
-        onClose={() => setSaveModalOpen(false)}
-        onConfirmSave={handleConfirmSavePreset}
+        activePresetName={state.activePresetName}
+        activePresetIsUser={state.activePresetIsUser}
+        onClose={() => setManagerOpen(false)}
+        onSave={handleSavePreset}
+        onRecall={(name) => recallPreset(name, true)}
+        onRequestDelete={(name) => setDeleteTarget(name)}
       />
 
-      {/* Delete User Preset Safety Confirmation Modal */}
+      {/* Delete confirmation pop-up (Confirm / Cancel) */}
       <DeletePresetModal
-        open={deleteModalOpen}
-        presetName={state.activePresetName}
-        onClose={() => setDeleteModalOpen(false)}
-        onConfirmDelete={handleConfirmDeletePreset}
+        open={deleteTarget !== null}
+        presetName={deleteTarget ?? ''}
+        onClose={() => setDeleteTarget(null)}
+        onConfirmDelete={handleConfirmDelete}
       />
     </main>
+    </ViewportScaler>
   );
 }

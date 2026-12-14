@@ -1,18 +1,32 @@
+/**
+ * JUCE 8 WebBrowserComponent bridge for Earthquake OV.
+ *
+ * Native functions registered in PluginEditor.cpp:
+ *   getState, setState, syncState, savePresets, loadPresets, getPluginInfo,
+ *   beginGesture, endGesture
+ *
+ * Native events emitted by PluginEditor.cpp:
+ *   stateRestored  – full state after the host restored a session / preset recall
+ *   masterState    – parameter values changed outside the UI (host automation)
+ *   meterData      – live metering every 100 ms
+ *
+ * When the page runs outside a JUCE host (plain browser during UI development)
+ * state and user presets fall back to localStorage so the UI stays functional.
+ * There are no mock audio sources or preview transports.
+ */
 import {
   clampState,
   DEFAULT_STATE,
   EarthquakeState,
-  extractParamValues,
-  FACTORY_PRESETS,
-  isFactoryPresetName,
   MeterData,
   ParamKey,
   PresetEntry,
   sanitizeUserPresets,
 } from '../types/plugin';
 
-const STATE_STORAGE_KEY = 'earthquake_ov_plugin_state_v2';
-const PRESETS_STORAGE_KEY = 'earthquake_ov_user_presets_v1';
+const STATE_STORAGE_KEY = 'earthquake_ov_plugin_state_v3';
+const PRESETS_STORAGE_KEY = 'earthquake_ov_user_presets_v2';
+const NATIVE_CALL_TIMEOUT_MS = 3000;
 
 interface JuceBackend {
   emitEvent: (eventId: string, payload: unknown) => void;
@@ -29,384 +43,217 @@ declare global {
   }
 }
 
-export interface InitialHydrationPayload {
+export interface PluginInfo {
+  name: string;
+  company: string;
+  version: string;
+  wrapperType: string;
+  sampleRate: number;
+  latencySamples: number;
+}
+
+export interface JuceInitialState {
   state: EarthquakeState;
   userPresets: PresetEntry[];
 }
 
-export interface PresetOperationResult {
-  ok: boolean;
-  error?: string;
-  state: EarthquakeState;
-  userPresets: PresetEntry[];
+export type NativeEventId = 'stateRestored' | 'masterState' | 'meterData';
+
+type Listener = (payload: unknown) => void;
+
+const pendingCalls = new Map<number, (value: unknown) => void>();
+const listeners = new Map<string, Set<Listener>>();
+const subscribedNativeEvents = new Set<string>();
+let nextCallId = 1;
+let completionHooked = false;
+
+function getBackend(): JuceBackend | undefined {
+  return typeof window !== 'undefined' ? window.__JUCE__?.backend : undefined;
 }
 
-type StateListener = (state: EarthquakeState) => void;
-type MeterListener = (meter: MeterData) => void;
+export function isJuceHost(): boolean {
+  return Boolean(getBackend());
+}
 
-class EarthquakeBridge {
-  private pendingCalls = new Map<number, { resolve: (val: unknown) => void; reject: (err: unknown) => void }>();
-  private nextCallId = 1;
-  private stateListeners = new Set<StateListener>();
-  private meterListeners = new Set<MeterListener>();
-  private initialized = false;
+function hookCompletionChannel(backend: JuceBackend): void {
+  if (completionHooked) return;
+  completionHooked = true;
+  backend.addEventListener('__juce__complete', (raw: unknown) => {
+    const payload = raw as { promiseId?: number; result?: unknown } | null;
+    if (!payload || typeof payload.promiseId !== 'number') return;
+    const resolve = pendingCalls.get(payload.promiseId);
+    if (resolve) {
+      pendingCalls.delete(payload.promiseId);
+      resolve(payload.result);
+    }
+  });
+}
 
-  public isJuceHost(): boolean {
-    return typeof window !== 'undefined' && Boolean(window.__JUCE__?.backend);
+/** Invokes a native function registered with WebBrowserComponent::Options::withNativeFunction. */
+export function callNative<T = unknown>(name: string, ...params: unknown[]): Promise<T | null> {
+  const backend = getBackend();
+  if (!backend) return Promise.resolve(null);
+  hookCompletionChannel(backend);
+
+  const resultId = nextCallId++;
+  return new Promise<T | null>((resolve) => {
+    const timer = window.setTimeout(() => {
+      if (pendingCalls.delete(resultId)) resolve(null);
+    }, NATIVE_CALL_TIMEOUT_MS);
+
+    pendingCalls.set(resultId, (value) => {
+      window.clearTimeout(timer);
+      resolve(value as T);
+    });
+
+    try {
+      backend.emitEvent('__juce__invoke', { name, params, resultId });
+    } catch {
+      window.clearTimeout(timer);
+      pendingCalls.delete(resultId);
+      resolve(null);
+    }
+  });
+}
+
+/** Subscribes to a native event (stateRestored, masterState, meterData). Returns an unsubscribe fn. */
+export function subscribe(eventId: NativeEventId, cb: Listener): () => void {
+  let set = listeners.get(eventId);
+  if (!set) {
+    set = new Set();
+    listeners.set(eventId, set);
   }
+  set.add(cb);
 
-  public init(): void {
-    if (this.initialized) return;
-    this.initialized = true;
-
-    const backend = window.__JUCE__?.backend;
-    if (!backend) return;
-
-    // JUCE 8 native function completion channel
-    backend.addEventListener('__juce__complete', (raw: unknown) => {
-      const payload = raw as { promiseId?: number; result?: unknown } | null;
-      if (!payload || typeof payload.promiseId !== 'number') return;
-      const pending = this.pendingCalls.get(payload.promiseId);
-      if (pending) {
-        this.pendingCalls.delete(payload.promiseId);
-        pending.resolve(payload.result);
-      }
-    });
-
-    // Bidirectional C++ -> React full state sync (on DAW automation, preset load, or window reopen)
-    backend.addEventListener('stateSync', (raw: unknown) => {
-      if (!raw || typeof raw !== 'object') return;
-      const parsed = clampState(raw as Partial<EarthquakeState>, DEFAULT_STATE);
-      this.saveLocalState(parsed);
-      this.stateListeners.forEach((cb) => cb(parsed));
-    });
-
-    // Real-time lock-free metering stream from processBlock (~30 Hz)
-    backend.addEventListener('meterData', (raw: unknown) => {
-      if (!raw || typeof raw !== 'object') return;
-      const d = raw as Partial<MeterData>;
-      const meter: MeterData = {
-        inputLevel: typeof d.inputLevel === 'number' ? d.inputLevel : 0,
-        outputLevel: typeof d.outputLevel === 'number' ? d.outputLevel : 0,
-        saturation: typeof d.saturation === 'number' ? d.saturation : 0,
-        lfoValue: typeof d.lfoValue === 'number' ? d.lfoValue : 0,
-        hasAudio: true,
-      };
-      this.meterListeners.forEach((cb) => cb(meter));
-    });
-  }
-
-  private invokeNative<T = unknown>(name: string, ...params: unknown[]): Promise<T | null> {
-    const backend = window.__JUCE__?.backend;
-    if (!backend) return Promise.resolve(null);
-
-    const resultId = this.nextCallId++;
-    return new Promise<T | null>((resolve, reject) => {
-      this.pendingCalls.set(resultId, {
-        resolve: (val) => resolve(val as T),
-        reject,
-      });
-
-      try {
-        backend.emitEvent('__juce__invoke', {
-          name,
-          params,
-          resultId,
-        });
-      } catch (err) {
-        this.pendingCalls.delete(resultId);
-        reject(err);
-      }
-
-      window.setTimeout(() => {
-        if (this.pendingCalls.has(resultId)) {
-          this.pendingCalls.delete(resultId);
-          resolve(null);
-        }
-      }, 2500);
+  const backend = getBackend();
+  if (backend && !subscribedNativeEvents.has(eventId)) {
+    subscribedNativeEvents.add(eventId);
+    backend.addEventListener(eventId, (payload: unknown) => {
+      listeners.get(eventId)?.forEach((fn) => fn(payload));
     });
   }
 
-  public async requestInitialState(): Promise<InitialHydrationPayload> {
-    this.init();
+  return () => {
+    listeners.get(eventId)?.delete(cb);
+  };
+}
 
-    if (this.isJuceHost()) {
-      const payload = await this.invokeNative<{
-        state?: Partial<EarthquakeState>;
-        userPresets?: unknown;
-      }>('requestState');
+/** Parses a stateRestored / masterState payload into a validated EarthquakeState. */
+export function parseStatePayload(raw: unknown, base: EarthquakeState): EarthquakeState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { state?: Partial<EarthquakeState> } & Partial<EarthquakeState>;
+  const next = clampState(obj.state ?? obj, base);
+  saveLocalState(next);
+  return next;
+}
 
-      if (payload && typeof payload === 'object') {
-        const syncedState = clampState(payload.state ?? (payload as Partial<EarthquakeState>), DEFAULT_STATE);
-        const userPresets = sanitizeUserPresets(payload.userPresets);
-        this.saveLocalState(syncedState);
-        return { state: syncedState, userPresets };
-      }
-    }
+export function parseMeterPayload(raw: unknown): MeterData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Partial<MeterData>;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return {
+    inputLevel: num(d.inputLevel),
+    outputLevel: num(d.outputLevel),
+    saturation: num(d.saturation),
+    lfoValue: num(d.lfoValue),
+    hasAudio: true,
+  };
+}
 
-    return {
-      state: this.loadLocalState(),
-      userPresets: this.loadLocalUserPresets(),
-    };
-  }
-
-  public async refreshUserPresets(): Promise<PresetEntry[]> {
-    if (this.isJuceHost()) {
-      const raw = await this.invokeNative<unknown>('refreshPresets');
-      if (Array.isArray(raw)) {
-        return sanitizeUserPresets(raw);
-      }
-    }
-    return this.loadLocalUserPresets();
-  }
-
-  public beginGesture(paramId: ParamKey): void {
-    if (this.isJuceHost()) {
-      void this.invokeNative('beginGesture', paramId);
-    }
-  }
-
-  public endGesture(paramId: ParamKey): void {
-    if (this.isJuceHost()) {
-      void this.invokeNative('endGesture', paramId);
+/** Restores all parameter values, the selected preset and the user preset list on page load. */
+export async function getJuceInitialState(): Promise<JuceInitialState> {
+  if (isJuceHost()) {
+    const payload = await callNative<{ state?: Partial<EarthquakeState>; userPresets?: unknown }>('getState');
+    if (payload && typeof payload === 'object') {
+      const state = clampState(payload.state ?? (payload as Partial<EarthquakeState>), DEFAULT_STATE);
+      saveLocalState(state);
+      return { state, userPresets: sanitizeUserPresets(payload.userPresets) };
     }
   }
+  return { state: loadLocalState(), userPresets: loadLocalPresets() };
+}
 
-  public setParameter(paramId: ParamKey, value: number | boolean, fullState: EarthquakeState): void {
-    this.saveLocalState(fullState);
-    if (this.isJuceHost()) {
-      const numericValue = typeof value === 'boolean' ? (value ? 1 : 0) : value;
-      void this.invokeNative('setParameter', paramId, numericValue);
+/** Pushes the current UI state (continuous edits) to the processor. */
+export function syncStateToJuce(state: EarthquakeState): void {
+  saveLocalState(state);
+  if (isJuceHost()) void callNative('syncState', state);
+}
+
+/** Applies a complete state atomically (preset recall); the host sees one gesture per parameter. */
+export function setStateToJuce(state: EarthquakeState): void {
+  saveLocalState(state);
+  if (isJuceHost()) void callNative('setState', state);
+}
+
+/** Persists the full user preset list through the JUCE bridge. Returns the list the plugin stored. */
+export async function savePresets(presets: PresetEntry[]): Promise<PresetEntry[]> {
+  const clean = sanitizeUserPresets(presets);
+  if (isJuceHost()) {
+    const res = await callNative<{ ok?: boolean; userPresets?: unknown; error?: string }>('savePresets', clean);
+    if (res && typeof res === 'object') {
+      if (res.ok === false) throw new Error(res.error || 'The plugin could not store the preset list.');
+      return sanitizeUserPresets(res.userPresets ?? clean);
+    }
+    throw new Error('No response from the plugin while saving presets.');
+  }
+  saveLocalPresets(clean);
+  return clean;
+}
+
+/** Loads the user preset list from the plugin (session state + shared preset library on disk). */
+export async function loadPresets(): Promise<PresetEntry[]> {
+  if (isJuceHost()) {
+    const res = await callNative<unknown>('loadPresets');
+    if (Array.isArray(res)) return sanitizeUserPresets(res);
+    if (res && typeof res === 'object' && 'userPresets' in (res as object)) {
+      return sanitizeUserPresets((res as { userPresets?: unknown }).userPresets);
     }
   }
+  return loadLocalPresets();
+}
 
-  public async loadPreset(
-    name: string,
-    isUser: boolean,
-    currentState: EarthquakeState
-  ): Promise<PresetOperationResult> {
-    if (this.isJuceHost()) {
-      const res = await this.invokeNative<{
-        ok?: boolean;
-        error?: string;
-        state?: Partial<EarthquakeState>;
-        userPresets?: unknown;
-      }>('loadPreset', name, isUser);
+export async function getPluginInfo(): Promise<PluginInfo | null> {
+  return callNative<PluginInfo>('getPluginInfo');
+}
 
-      if (res && typeof res === 'object') {
-        const nextState = clampState(res.state ?? currentState, currentState);
-        const userPresets = sanitizeUserPresets(res.userPresets);
-        this.saveLocalState(nextState);
-        return {
-          ok: Boolean(res.ok),
-          error: typeof res.error === 'string' ? res.error : undefined,
-          state: nextState,
-          userPresets,
-        };
-      }
-    }
+export function beginGesture(paramId: ParamKey): void {
+  if (isJuceHost()) void callNative('beginGesture', paramId);
+}
 
-    const userPresets = this.loadLocalUserPresets();
-    const target = isUser
-      ? userPresets.find((p) => p.name.toLowerCase() === name.trim().toLowerCase())
-      : FACTORY_PRESETS.find((p) => p.name.toLowerCase() === name.trim().toLowerCase());
+export function endGesture(paramId: ParamKey): void {
+  if (isJuceHost()) void callNative('endGesture', paramId);
+}
 
-    if (!target) {
-      return {
-        ok: false,
-        error: 'Preset not found.',
-        state: currentState,
-        userPresets,
-      };
-    }
-
-    const nextState: EarthquakeState = {
-      ...target.values,
-      activePresetName: target.name,
-      activePresetIsUser: target.isUser,
-      activePresetModified: false,
-    };
-    this.saveLocalState(nextState);
-    return { ok: true, state: nextState, userPresets };
-  }
-
-  public async saveUserPreset(
-    rawName: string,
-    currentState: EarthquakeState
-  ): Promise<PresetOperationResult> {
-    const cleanName = rawName.trim().replace(/\s+/g, ' ').slice(0, 64);
-
-    if (!cleanName) {
-      return {
-        ok: false,
-        error: 'Please enter a preset name.',
-        state: currentState,
-        userPresets: await this.refreshUserPresets(),
-      };
-    }
-
-    if (isFactoryPresetName(cleanName)) {
-      return {
-        ok: false,
-        error: 'Factory presets are protected. Choose a custom preset name.',
-        state: currentState,
-        userPresets: await this.refreshUserPresets(),
-      };
-    }
-
-    if (this.isJuceHost()) {
-      const res = await this.invokeNative<{
-        ok?: boolean;
-        error?: string;
-        state?: Partial<EarthquakeState>;
-        userPresets?: unknown;
-      }>('saveUserPreset', cleanName);
-
-      if (res && typeof res === 'object') {
-        const nextState = clampState(res.state ?? currentState, currentState);
-        const userPresets = sanitizeUserPresets(res.userPresets);
-        this.saveLocalState(nextState);
-        return {
-          ok: Boolean(res.ok),
-          error: typeof res.error === 'string' ? res.error : undefined,
-          state: nextState,
-          userPresets,
-        };
-      }
-    }
-
-    const existing = this.loadLocalUserPresets().filter(
-      (p) => p.name.toLowerCase() !== cleanName.toLowerCase()
-    );
-    const updated: PresetEntry[] = [
-      ...existing,
-      {
-        name: cleanName,
-        isUser: true,
-        values: extractParamValues(currentState),
-      },
-    ].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-
-    this.saveLocalUserPresets(updated);
-    const nextState: EarthquakeState = {
-      ...currentState,
-      activePresetName: cleanName,
-      activePresetIsUser: true,
-      activePresetModified: false,
-    };
-    this.saveLocalState(nextState);
-    return { ok: true, state: nextState, userPresets: updated };
-  }
-
-  public async deleteUserPreset(
-    name: string,
-    currentState: EarthquakeState
-  ): Promise<PresetOperationResult> {
-    const cleanName = name.trim();
-    if (!cleanName || isFactoryPresetName(cleanName)) {
-      return {
-        ok: false,
-        error: 'Factory presets cannot be deleted.',
-        state: currentState,
-        userPresets: await this.refreshUserPresets(),
-      };
-    }
-
-    if (this.isJuceHost()) {
-      const res = await this.invokeNative<{
-        ok?: boolean;
-        error?: string;
-        state?: Partial<EarthquakeState>;
-        userPresets?: unknown;
-      }>('deleteUserPreset', cleanName);
-
-      if (res && typeof res === 'object') {
-        const nextState = clampState(res.state ?? currentState, currentState);
-        const userPresets = sanitizeUserPresets(res.userPresets);
-        this.saveLocalState(nextState);
-        return {
-          ok: Boolean(res.ok),
-          error: typeof res.error === 'string' ? res.error : undefined,
-          state: nextState,
-          userPresets,
-        };
-      }
-    }
-
-    const existing = this.loadLocalUserPresets();
-    const filtered = existing.filter((p) => p.name.toLowerCase() !== cleanName.toLowerCase());
-    if (filtered.length === existing.length) {
-      return {
-        ok: false,
-        error: 'User preset not found.',
-        state: currentState,
-        userPresets: existing,
-      };
-    }
-
-    this.saveLocalUserPresets(filtered);
-    const wasActive =
-      currentState.activePresetIsUser &&
-      currentState.activePresetName.toLowerCase() === cleanName.toLowerCase();
-
-    const nextState: EarthquakeState = wasActive
-      ? {
-          ...currentState,
-          activePresetIsUser: false,
-          activePresetModified: true,
-        }
-      : currentState;
-
-    this.saveLocalState(nextState);
-    return { ok: true, state: nextState, userPresets: filtered };
-  }
-
-  public onStateSync(listener: StateListener): () => void {
-    this.stateListeners.add(listener);
-    return () => this.stateListeners.delete(listener);
-  }
-
-  public onMeterData(listener: MeterListener): () => void {
-    this.meterListeners.add(listener);
-    return () => this.meterListeners.delete(listener);
-  }
-
-  private loadLocalState(): EarthquakeState {
-    try {
-      const raw = window.localStorage.getItem(STATE_STORAGE_KEY);
-      if (!raw) return DEFAULT_STATE;
-      const parsed = JSON.parse(raw) as Partial<EarthquakeState>;
-      return clampState(parsed, DEFAULT_STATE);
-    } catch {
-      return DEFAULT_STATE;
-    }
-  }
-
-  private saveLocalState(state: EarthquakeState): void {
-    try {
-      window.localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore sandbox storage restrictions
-    }
-  }
-
-  private loadLocalUserPresets(): PresetEntry[] {
-    try {
-      const raw = window.localStorage.getItem(PRESETS_STORAGE_KEY);
-      if (!raw) return [];
-      return sanitizeUserPresets(JSON.parse(raw));
-    } catch {
-      return [];
-    }
-  }
-
-  private saveLocalUserPresets(presets: PresetEntry[]): void {
-    try {
-      window.localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(presets));
-    } catch {
-      // Ignore sandbox storage restrictions
-    }
+function loadLocalState(): EarthquakeState {
+  try {
+    const raw = window.localStorage.getItem(STATE_STORAGE_KEY);
+    return raw ? clampState(JSON.parse(raw) as Partial<EarthquakeState>, DEFAULT_STATE) : DEFAULT_STATE;
+  } catch {
+    return DEFAULT_STATE;
   }
 }
 
-export const juceBridge = new EarthquakeBridge();
+function saveLocalState(state: EarthquakeState): void {
+  try {
+    window.localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // storage may be unavailable inside sandboxed WebViews
+  }
+}
+
+function loadLocalPresets(): PresetEntry[] {
+  try {
+    const raw = window.localStorage.getItem(PRESETS_STORAGE_KEY);
+    return raw ? sanitizeUserPresets(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalPresets(presets: PresetEntry[]): void {
+  try {
+    window.localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(presets));
+  } catch {
+    // storage may be unavailable inside sandboxed WebViews
+  }
+}

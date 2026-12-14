@@ -60,7 +60,7 @@ export const PresetBar: React.FC<PresetBarProps> = ({
   const toggleMenu = () => {
     const next = !menuOpen;
     if (next) {
-      // Trigger fresh disk rescan when opening dropdown so presets saved in other tracks appear immediately
+      // Reload the user preset list when opening so presets saved by other instances appear
       onRefreshPresets();
     }
     setMenuOpen(next);
@@ -138,12 +138,12 @@ export const PresetBar: React.FC<PresetBarProps> = ({
           setMenuOpen(false);
           onOpenSaveModal();
         }}
-        aria-label="Save user preset"
-        title="Save current settings as a user preset"
+        aria-label="Open user preset manager"
+        title="Save, recall and delete user presets"
         className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-semibold tracking-[0.04em] text-zinc-200 whitespace-nowrap transition-colors hover:bg-red-700/90 hover:text-white outline-none focus-visible:ring-1 focus-visible:ring-red-500"
       >
         <Save className="h-3.5 w-3.5 shrink-0" />
-        <span>Save</span>
+        <span>Presets</span>
       </button>
 
       {/* Delete User Preset Button (Protected for Factory Presets) */}
