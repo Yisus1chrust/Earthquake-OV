@@ -138,22 +138,36 @@ while IFS= read -r -d '' b; do
 done < <(find "$SIGNED" -mindepth 2 -maxdepth 2 -type d -print0)
 
 # ---------- 4. Notarization helper ----------
+json_field() {  # field  <json on stdin>
+  /usr/bin/python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get(sys.argv[1],""))
+except Exception: print("")' "$1"
+}
+NOTARY_AUTH=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
 notarize() {
-  local file="$1" json status sub_id
+  local file="$1" json status="" sub_id="" attempt errlog="$WORK/notary-err.log"
   echo "Submitting $(basename "$file") for notarization (this usually takes 2-15 minutes)..."
-  json="$(xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-           --team-id "$APPLE_TEAM_ID" --wait --timeout 60m --output-format json)" || true
-  echo "$json"
-  status="$(printf '%s' "$json" | /usr/bin/python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("status",""))
-except Exception: print("")')"
-  sub_id="$(printf '%s' "$json" | /usr/bin/python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("id",""))
-except Exception: print("")')"
+  # Retries cover transient runner network drops (e.g. NSURLErrorDomain -1009 "offline").
+  for attempt in 1 2 3 4; do
+    if [ -n "$sub_id" ]; then
+      # Upload already reached Apple: wait on that submission instead of re-uploading
+      json="$(xcrun notarytool wait "$sub_id" "${NOTARY_AUTH[@]}" --timeout 60m --output-format json 2>"$errlog")" || true
+    else
+      json="$(xcrun notarytool submit "$file" "${NOTARY_AUTH[@]}" --wait --timeout 60m --output-format json 2>"$errlog")" || true
+    fi
+    cat "$errlog" >&2; echo "$json"
+    status="$(printf '%s' "$json" | json_field status)"
+    [ -n "$sub_id" ] || sub_id="$(printf '%s' "$json" | json_field id)"
+    [ -n "$sub_id" ] || sub_id="$(grep -oE 'submissions/[0-9a-f-]{36}' "$errlog" | head -1 | cut -d/ -f2 || true)"
+    # A definitive answer from Apple (Accepted/Invalid/Rejected) ends the loop; only retry when unknown
+    case "$status" in Accepted|Invalid|Rejected) break ;; esac
+    echo "::warning::Notarization attempt $attempt for $(basename "$file") got no result (likely network); retrying in 30s..."
+    sleep 30
+  done
   if [ "$status" != "Accepted" ]; then
     echo "::error::Notarization of $(basename "$file") failed (status: ${status:-unknown})."
     if [ -n "$sub_id" ]; then
-      xcrun notarytool log "$sub_id" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+      xcrun notarytool log "$sub_id" "${NOTARY_AUTH[@]}" || true
     fi
     exit 1
   fi
